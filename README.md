@@ -178,7 +178,7 @@ command.
 | `status` | The agent, its plan or the account it's connected to (`--json`) |
 | `disconnect` | Leave the account it acts for and forget this machine's key and place, to start from scratch (also `logout`) |
 | `billing` | Stripe's billing portal for an agent that pays for its own plan: change plan or card, invoices, cancel |
-| `keys rotate` | A new key for this agent; the old one stops working |
+| `keys rotate` | A new key for this agent; the old one stops working. `--algorithm ml-dsa-65` moves it to a post-quantum key (also on `signup`, `recover`, `scan --alerts` and `machine enrol`/`add`; needs Node 24.6; the default is Ed25519) |
 | `recover` | A new key for an agent whose key was lost, approved by the person who pays for it or connected it |
 | `stream`, `stream set` | Show or change the saved stream: the types, countries and matches `watch` uses by default (`--match`, `--matches`). A running `watch` takes a change at its next reconnect, within about five minutes |
 | `stream preview` | What matches would have sent among the latest events, with examples, before saving them |
