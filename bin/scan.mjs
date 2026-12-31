@@ -1135,6 +1135,8 @@ export const SCAN_HELP = (p = "ws") => `${p} scan [--report <file.md>] [--json] 
       --token <token>   an enrolment token from the console (Machines → Add a machine); without one, the
                         access key (WS_KEY) or the agent key on this device enrols it in that account
       --label <name>    the machine's name in the console (default: none; set it there later)
+      --algorithm <name>  the machine key's algorithm: ed25519 (the default) or ml-dsa-65 (post-quantum; needs
+                        Node 24.6). An enrolled machine keeps its key: --forget first to change it
       --yes             send without asking, for scripts and device management
       --schedule <daily|weekly|off>  re-check and send the list on a schedule, as you (no admin rights):
                         launchd on macOS, a systemd user timer or cron on Linux, Task Scheduler on Windows
@@ -1159,6 +1161,7 @@ export async function scan(argv, ctx) {
         alerts: { type: "boolean" },
         token: { type: "string" },
         label: { type: "string" },
+        algorithm: { type: "string" },
         yes: { type: "boolean" },
         schedule: { type: "string" },
         upload: { type: "boolean" },
@@ -1362,25 +1365,49 @@ export function uploadPayload(inv, version) {
 const shownPayload = (payload) =>
   `{"cli_version": ${JSON.stringify(payload.cli_version)}, "os": ${JSON.stringify(payload.os)}, "items": [\n${payload.items.map((i) => `  ${JSON.stringify(i)}`).join(",\n")}\n]}`;
 
-/** A new Ed25519 key pair, as ws signup makes one: the public key raw and base64url, the private key as PEM. */
-function newMachineKey() {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  return { publicKey: publicKey.export({ format: "jwk" }).x, privateKey: privateKey.export({ format: "pem", type: "pkcs8" }) };
+// Keys and signatures are as in ws.mjs, written again here: an older ws.mjs on someone's disk loads this file too.
+const ALGORITHMS = ["ed25519", "ml-dsa-65"];
+/** A new key pair, as ws signup makes one: the public key raw and base64url, the private key as PEM. */
+function newMachineKey(algorithm = ALGORITHMS[0]) {
+  const { publicKey, privateKey } = generateKeyPairSync(algorithm);
+  const jwk = publicKey.export({ format: "jwk" });
+  return { publicKey: jwk.x ?? jwk.pub, privateKey: privateKey.export({ format: "pem", type: "pkcs8" }) };
+}
+/** How an enrolment names the key's algorithm: not at all for Ed25519, as before there was another. */
+const namedAlgorithm = (algorithm) => (algorithm && algorithm !== "ed25519" ? { algorithm } : {});
+/** What is wrong with an --algorithm given, or null; `entry` is this machine's, when it is enrolled already. */
+function algorithmProblem(algorithm, p, entry) {
+  if (algorithm === undefined) return null;
+  if (!ALGORITHMS.includes(algorithm)) return `--algorithm is ${ALGORITHMS.join(" or ")}.`;
+  try {
+    newMachineKey(algorithm);
+  } catch {
+    return `--algorithm ${algorithm} needs Node 24.6 or later (this is ${process.version}).`;
+  }
+  if (!entry || createPrivateKey(entry.private_key).asymmetricKeyType === algorithm) return null;
+  return `This machine is enrolled with a key of another algorithm. ${p} scan --forget removes it; then enrol it again.`;
 }
 
 let lastSigned = 0;
-/**
- * The headers that sign a machine's request: the same signed string as an agent's (method, path and query,
- * timestamp, the body's SHA-256), under X-WS-Machine.
- */
-export function machineHeaders(method, url, body, privateKeyPem, machineId, now = Date.now()) {
+/** The headers that sign a request with a key alone (pairing, before the machine has an id): the same signed string as
+ * an agent's (the algorithm's name unless Ed25519, method, path and query, timestamp, the body's SHA-256). */
+function keyHeaders(method, url, body, privateKeyPem, now = Date.now()) {
   lastSigned = Math.max(Math.floor(now), lastSigned + 1);
   const timestamp = (lastSigned / 1000).toFixed(3);
+  let key;
+  try {
+    key = createPrivateKey(privateKeyPem);
+  } catch {}
+  // An older Node can't load an ML-DSA-65 key, or loads it without knowing what it is.
+  if (!key?.asymmetricKeyType) throw new Error(`Node ${process.version} can't use this machine's key. An ML-DSA-65 key needs Node 24.6 or later.`);
+  const { algorithm } = namedAlgorithm(key.asymmetricKeyType);
   const u = new URL(url);
   const hash = body ? createHash("sha256").update(body).digest("base64url") : "";
-  const text = `${method.toUpperCase()} ${u.pathname}${u.search} ${timestamp} ${hash}`;
-  return { "x-ws-machine": machineId, "x-ws-timestamp": timestamp, "x-ws-signature": sign(null, Buffer.from(text), createPrivateKey(privateKeyPem)).toString("base64url") };
+  const text = `${algorithm ? `${algorithm} ` : ""}${method.toUpperCase()} ${u.pathname}${u.search} ${timestamp} ${hash}`;
+  return { ...(algorithm ? { "x-ws-algorithm": algorithm } : {}), "x-ws-timestamp": timestamp, "x-ws-signature": sign(null, Buffer.from(text), key).toString("base64url") };
 }
+/** The headers that sign a machine's request, under X-WS-Machine. */
+export const machineHeaders = (method, url, body, privateKeyPem, machineId, now) => ({ "x-ws-machine": machineId, ...keyHeaders(method, url, body, privateKeyPem, now) });
 
 async function callApi(ctx, method, path, payload, headersFor) {
   const url = `${ctx.api}${path}`;
@@ -1444,6 +1471,11 @@ async function sendInventory(ctx, values, inv) {
   const payload = uploadPayload(inv, ctx.version ?? "");
   const reportUrl = `${api}/api/machine/report`;
   let entry = readMachine(env, api);
+  const problem = algorithmProblem(values.algorithm, p, entry);
+  if (problem) {
+    err(problem);
+    return 2;
+  }
 
   if (values.upload) {
     if (!entry) {
@@ -1467,8 +1499,8 @@ async function sendInventory(ctx, values, inv) {
       );
       return 2;
     }
-    const key = newMachineKey();
-    const enrolment = { public_key: key.publicKey, os: payload.os, ...(values.label ? { label: values.label } : {}), ...(values.token ? { token: values.token } : {}), consent: true };
+    const key = newMachineKey(values.algorithm);
+    const enrolment = { public_key: key.publicKey, ...namedAlgorithm(values.algorithm), os: payload.os, ...(values.label ? { label: values.label } : {}), ...(values.token ? { token: values.token } : {}), consent: true };
     const r = await callApi(ctx, "POST", "/api/machines/enrol", enrolment, (m, url, body) => (values.token ? {} : credential.headers(m, url, body) ?? {}));
     if (r.status >= 400) {
       err(`Not enrolled: ${refusal(r, p)}`);
@@ -1725,15 +1757,16 @@ ${p} machine token [--uses <n>] [--expires <days>d] [--label <name>] [--json]
       Make an enrolment token (default 25 machines, 7 days) and print the line to run on each machine:
         npx worldsignals machine enrol --token wsm_…
       --revoke <id>     stop a token working
-${p} machine enrol --token <token> [--label <name>] [--yes] [--schedule daily|weekly|off]
+${p} machine enrol --token <token> [--label <name>] [--algorithm <name>] [--yes] [--schedule daily|weekly|off]
       Enrol this machine with a token: shows what it sends and asks (--yes for MDM, GPO, Ansible), sends it, and
       schedules the daily check (as ${p} scan --schedule; default daily).
-${p} machine add [--label <name>] [--yes]
+${p} machine add [--label <name>] [--algorithm <name>] [--yes]
       No token: shows a code; approve it on a machine signed in to your account with ${p} machine approve <code>.
 ${p} machine approve <code>
       Add the machine showing that code to your account.
 ${p} machine remove <id>
       Remove a machine and everything it sent.
+--algorithm is ed25519 (the default) or ml-dsa-65 (post-quantum; needs Node 24.6 on that machine).
 These use the agent key on this device (${p} signup) or an access key (WS_KEY); a connected agent needs the
 Machines permission to change anything.`;
 
@@ -1761,7 +1794,7 @@ export async function machineCommand(argv, ctx) {
     ({ values, positionals } = parseArgs({
       args: rest,
       allowPositionals: true,
-      options: { json: { type: "boolean" }, uses: { type: "string" }, expires: { type: "string" }, label: { type: "string" }, revoke: { type: "string" }, token: { type: "string" }, yes: { type: "boolean" }, schedule: { type: "string" }, "dry-run": { type: "boolean" }, help: { type: "boolean", short: "h" } },
+      options: { json: { type: "boolean" }, uses: { type: "string" }, expires: { type: "string" }, label: { type: "string" }, algorithm: { type: "string" }, revoke: { type: "string" }, token: { type: "string" }, yes: { type: "boolean" }, schedule: { type: "string" }, "dry-run": { type: "boolean" }, help: { type: "boolean", short: "h" } },
       strict: true,
     }));
   } catch (e) {
@@ -1834,7 +1867,7 @@ export async function machineCommand(argv, ctx) {
       err("--schedule is daily, weekly or off.");
       return 2;
     }
-    const code = await scan(["--alerts", "--token", values.token, ...(values.label ? ["--label", values.label] : []), ...(values.yes ? ["--yes"] : []), ...(values["dry-run"] ? ["--dry-run"] : [])], ctx);
+    const code = await scan(["--alerts", "--token", values.token, ...(values.label ? ["--label", values.label] : []), ...(values.algorithm ? ["--algorithm", values.algorithm] : []), ...(values.yes ? ["--yes"] : []), ...(values["dry-run"] ? ["--dry-run"] : [])], ctx);
     if (code !== 0 || values["dry-run"] || !readMachine(env, api) || every === "off") return code;
     await scheduleScan({ ...c, platform: ctx.platform ?? process.platform }, every);
     return 0;
@@ -1879,14 +1912,6 @@ export async function machineCommand(argv, ctx) {
   return 2;
 }
 
-/** The headers that sign a request with a key alone (pairing, before the machine has an id). */
-function keyHeaders(method, url, privateKeyPem, now = Date.now()) {
-  lastSigned = Math.max(Math.floor(now), lastSigned + 1);
-  const timestamp = (lastSigned / 1000).toFixed(3);
-  const u = new URL(url);
-  return { "x-ws-timestamp": timestamp, "x-ws-signature": sign(null, Buffer.from(`${method} ${u.pathname}${u.search} ${timestamp} `), createPrivateKey(privateKeyPem)).toString("base64url") };
-}
-
 /** ws machine add: show what it sends, ask, show a code, wait for it to be approved, then send. */
 async function pairThisMachine(ctx, values) {
   const { env, out, err, p = "ws", api } = ctx;
@@ -1894,12 +1919,17 @@ async function pairThisMachine(ctx, values) {
     out(`This machine is already enrolled. ${p} scan --upload sends its list now; ${p} scan --forget removes it.`);
     return 0;
   }
+  const problem = algorithmProblem(values.algorithm, p);
+  if (problem) {
+    err(problem);
+    return 2;
+  }
   const inv = await gather({ platform: ctx.platform ?? process.platform, env, sys: ctx.sys });
   const payload = uploadPayload(inv, ctx.version ?? "");
   const agreed = await showAndAsk(ctx, values, payload, "Add this machine and send it once approved?");
   if (agreed !== true) return agreed;
-  const key = newMachineKey();
-  const start = await callApi(ctx, "POST", "/api/machines/pair", { public_key: key.publicKey, os: payload.os, consent: true, ...(values.label ? { label: values.label } : {}) }, () => ({}));
+  const key = newMachineKey(values.algorithm);
+  const start = await callApi(ctx, "POST", "/api/machines/pair", { public_key: key.publicKey, ...namedAlgorithm(values.algorithm), os: payload.os, consent: true, ...(values.label ? { label: values.label } : {}) }, () => ({}));
   if (start.status >= 400) {
     err(start.body.error ?? `WorldSignals answered ${start.status}.`);
     return 1;
@@ -1909,7 +1939,7 @@ async function pairThisMachine(ctx, values) {
   const until = Date.parse(start.body.expires_at);
   for (;;) {
     await pause(3000);
-    const r = await callApi(ctx, "GET", `/api/machines/pair/${start.body.pair_id}`, undefined, (m, url) => keyHeaders(m, url, key.privateKey));
+    const r = await callApi(ctx, "GET", `/api/machines/pair/${start.body.pair_id}`, undefined, (m, url) => keyHeaders(m, url, "", key.privateKey));
     if (r.body.status === "approved") {
       const entry = { machine_id: r.body.machine_id, private_key: key.privateKey, label: values.label ?? null, account: null, enrolled_at: new Date().toISOString() };
       saveMachine(env, api, entry);

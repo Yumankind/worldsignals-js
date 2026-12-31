@@ -45,7 +45,7 @@ Get started (no email needed):
   ${p} events     and read events
 
 Your agent:
-  ${p} signup [--name <name>] [--label <label>] [--email <email>] [--force] [--json]
+  ${p} signup [--name <name>] [--label <label>] [--email <email>] [--algorithm <name>] [--force] [--json]
       Create the agent's account and its key on this device: an Ed25519 key pair made here, whose private key never
       leaves it. It is kept in ~/.config/worldsignals/agent.json, readable only by you (a file, not the
       OS keychain), and every request is signed with it.
@@ -53,6 +53,7 @@ Your agent:
                          (default: Claude Code when run from it, else "WorldSignals CLI")
       --label <label>    tells your agents apart, e.g. laptop or ci
       --email <email>    optional; WorldSignals sends no email to it
+      --algorithm <name> the key's algorithm: ed25519 (the default) or ml-dsa-65 (post-quantum; needs Node 24.6)
       --force            replace the agent key already on this device (the old one can't be used again)
       --json             the new agent as one JSON object: {status, agent_id, name, key_file, next}
 
@@ -83,8 +84,11 @@ Your agent:
   ${p} billing [--no-open]
       Open Stripe's billing portal for the agent's own subscription (paid agents only): change the
       plan or the card, see invoices, cancel.
-  ${p} keys rotate
+  ${p} keys rotate [--algorithm <name>] [--keep-old]
       Replace the agent key with a new one made on this device; the old one stops working.
+      --algorithm <name> ed25519 or ml-dsa-65 (post-quantum; needs Node 24.6); default: as the key it replaces
+      --keep-old         moving to the other algorithm, let the old key go on working where else it is kept, until
+                         the next ${p} keys rotate from here
   ${p} disconnect [--force]
       Start from scratch: leave the account the agent is connected to (as if the person revoked it in
       their console), then forget this device's agent key and where ${p} watch stopped (kept with WS_KEY set
@@ -92,7 +96,7 @@ Your agent:
       is refused until that plan ends (cancel it with ${p} billing), as it would go on with no key to use it.
       --force            forget the key here anyway: when the plan should stay, or WorldSignals can't be
                          reached (${p} recover binds a new key to the agent later)
-  ${p} recover [--name <name>] [--label <label>] [--email <email>]
+  ${p} recover [--name <name>] [--label <label>] [--email <email>] [--algorithm <name>]
       Lost the key, or a new device? Make a new key and bind it to your existing agent: prints a code
       that the person the agent is connected to (or who paid for it) approves, signed in.
 
@@ -505,6 +509,8 @@ export async function matchesOption(values, readStdin = () => Promise.resolve(""
 // kept by server (WS_API), so a key made against a test server is never sent to another. Every request is signed:
 // X-WS-Agent (the agent's id), X-WS-Timestamp (unix seconds, with milliseconds) and X-WS-Signature, the base64url Ed25519 signature of
 // "<METHOD> <path+query> <timestamp> <base64url sha256 of the body, or nothing>".
+// With --algorithm ml-dsa-65 the key is ML-DSA-65 instead (post-quantum): its requests name it in X-WS-Algorithm, and
+// the signed string starts with that name. The key itself says which it is, so nothing else is kept about it.
 
 const configDir = (env) => join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config"), "worldsignals");
 /** Where the agent key is kept. */
@@ -532,22 +538,50 @@ function saveAgent(env, api, entry) {
   writeWhole(path, `${JSON.stringify({ version: 1, agents }, null, 2)}\n`, 0o600);
 }
 
-/** A new Ed25519 key pair: the public key raw and base64url (what the server takes), the private key as PEM. */
-export function newKeyPair() {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  return { publicKey: publicKey.export({ format: "jwk" }).x, privateKey: privateKey.export({ format: "pem", type: "pkcs8" }) };
+/** The algorithms --algorithm takes; the first is the default. */
+const ALGORITHMS = ["ed25519", "ml-dsa-65"];
+
+/** A new key pair: the public key raw and base64url (what the server takes), the private key as PEM. */
+export function newKeyPair(algorithm = ALGORITHMS[0]) {
+  const { publicKey, privateKey } = generateKeyPairSync(algorithm);
+  const jwk = publicKey.export({ format: "jwk" });
+  return { publicKey: jwk.x ?? jwk.pub, privateKey: privateKey.export({ format: "pem", type: "pkcs8" }) };
 }
 
-const signText = (text, privateKeyPem) => sign(null, Buffer.from(text), createPrivateKey(privateKeyPem)).toString("base64url");
+/** What is wrong with an --algorithm given, or null: a name we don't know, or one this Node can't make keys for. */
+function algorithmProblem(algorithm) {
+  if (algorithm === undefined) return null;
+  if (!ALGORITHMS.includes(algorithm)) return `--algorithm is ${ALGORITHMS.join(" or ")}.`;
+  try {
+    newKeyPair(algorithm);
+    return null;
+  } catch {
+    return `--algorithm ${algorithm} needs Node 24.6 or later (this is ${process.version}).`;
+  }
+}
+/** How a body names a new key's algorithm: not at all for Ed25519, so that a request with one stays as it always was. */
+const namedAlgorithm = (algorithm) => (algorithm && algorithm !== "ed25519" ? { algorithm } : {});
 
-/** The string an agent request's signature covers. */
-export function signedString(method, url, body, timestamp) {
+function readKey(privateKeyPem) {
+  let key;
+  try {
+    key = createPrivateKey(privateKeyPem);
+  } catch {}
+  // An older Node can't load an ML-DSA-65 key, or loads it without knowing what it is.
+  if (!key?.asymmetricKeyType) throw new Error(`Node ${process.version} can't use the key on this device. An ML-DSA-65 key needs Node 24.6 or later.`);
+  return key;
+}
+/** A saved private key's algorithm. */
+const algorithmOf = (privateKeyPem) => readKey(privateKeyPem).asymmetricKeyType;
+const signText = (text, privateKeyPem) => sign(null, Buffer.from(text), readKey(privateKeyPem)).toString("base64url");
+
+/** The string an agent request's signature covers; it starts with the key's algorithm when the request names one. */
+export function signedString(method, url, body, timestamp, algorithm) {
   const u = new URL(url);
   const hash = body ? createHash("sha256").update(body).digest("base64url") : "";
-  return `${method.toUpperCase()} ${u.pathname}${u.search} ${timestamp} ${hash}`;
+  return `${algorithm ? `${algorithm} ` : ""}${method.toUpperCase()} ${u.pathname}${u.search} ${timestamp} ${hash}`;
 }
 
-/** The headers that sign one request with an agent key; without an agent id (ws signup), only the signature. */
 let lastSigned = 0;
 /** X-WS-Timestamp: unix seconds with milliseconds, never the same twice in one run. Ed25519 signs the same string the
  * same way, and the server refuses a signature it has seen. */
@@ -556,16 +590,19 @@ export function signingTime(now = Date.now()) {
   return (lastSigned / 1000).toFixed(3);
 }
 
+/** The headers that sign one request with an agent key; without an agent id (ws signup), only the signature. */
 export function agentHeaders(method, url, body, privateKeyPem, agentId, timestamp = signingTime()) {
+  const { algorithm } = namedAlgorithm(algorithmOf(privateKeyPem));
   return {
     ...(agentId ? { "x-ws-agent": agentId } : {}),
+    ...(algorithm ? { "x-ws-algorithm": algorithm } : {}),
     "x-ws-timestamp": timestamp,
-    "x-ws-signature": signText(signedString(method, url, body, timestamp), privateKeyPem),
+    "x-ws-signature": signText(signedString(method, url, body, timestamp, algorithm), privateKeyPem),
   };
 }
 
 /** What the new key signs for ws keys rotate, to prove this device holds it. */
-export const rotateString = (agentId, newPublicKey, timestamp) => `rotate ${agentId} ${newPublicKey} ${timestamp}`;
+export const rotateString = (agentId, newPublicKey, timestamp, algorithm) => `rotate ${agentId} ${algorithm ? `${algorithm} ` : ""}${newPublicKey} ${timestamp}`;
 
 /**
  * How a command that reads events proves who it is: an access key given (--key, WS_KEY), else the agent key. Each
@@ -899,10 +936,10 @@ const connectJson = (flow) => ({
  * here; on failure, `existing` (what the file held) is put back. Answers {pending, body, payload}, or {code} once the
  * failure is said.
  */
-async function registerKey(ctx, { name, label, email, recover = false }, existing) {
+async function registerKey(ctx, { name, label, email, algorithm, recover = false }, existing) {
   const { env, api, err } = ctx;
-  const keys = newKeyPair();
-  const payload = JSON.parse(JSON.stringify({ public_key: keys.publicKey, name, label, email, ...(recover ? { recover: true } : {}) }));
+  const keys = newKeyPair(algorithm);
+  const payload = JSON.parse(JSON.stringify({ public_key: keys.publicKey, ...namedAlgorithm(algorithm), name, label, email, ...(recover ? { recover: true } : {}) }));
   const pending = { public_key: keys.publicKey, private_key: keys.privateKey, created_at: new Date().toISOString() };
   try {
     saveAgent(env, api, { ...pending, pending: true });
@@ -942,7 +979,7 @@ async function initCommand(rest, ctx, { recover = false } = {}) {
   const OLD = ["type", "country", "plan", "billing", "company", "role", "use-case", "agent-version"];
   const { values } = parseArgs({
     args: rest,
-    options: { name: str, label: str, email: str, force: { type: "boolean" }, "no-wait": { type: "boolean" }, agent: str, ...(recover ? {} : { json: { type: "boolean" } }), ...Object.fromEntries(OLD.map((k) => [k, str])) },
+    options: { name: str, label: str, email: str, algorithm: str, force: { type: "boolean" }, "no-wait": { type: "boolean" }, agent: str, ...(recover ? {} : { json: { type: "boolean" } }), ...Object.fromEntries(OLD.map((k) => [k, str])) },
   });
   values.name ??= values.agent;
   const old = OLD.filter((k) => values[k] !== undefined);
@@ -954,6 +991,11 @@ async function initCommand(rest, ctx, { recover = false } = {}) {
   }
   if (values.email && !EMAIL.test(values.email)) {
     err(`--email needs an email address, like ana@example.com (it's optional).`);
+    return 2;
+  }
+  const problem = algorithmProblem(values.algorithm);
+  if (problem) {
+    err(problem);
     return 2;
   }
   const existing = readAgent(env, api);
@@ -984,7 +1026,7 @@ async function initCommand(rest, ctx, { recover = false } = {}) {
         ` (unless ${p} recover binds a new key to it); a plan paid for it stays with it until it's cancelled.`,
     );
   }
-  const made = await registerKey(ctx, { name: values.name ?? (recover ? undefined : defaultAgentName(env)), label: values.label, email: values.email, recover }, existing);
+  const made = await registerKey(ctx, { name: values.name ?? (recover ? undefined : defaultAgentName(env)), label: values.label, email: values.email, algorithm: values.algorithm, recover }, existing);
   if (made.code !== undefined) return made.code;
   const { pending, body, payload } = made;
   if (recover) {
@@ -1421,9 +1463,18 @@ async function keysCommand(rest, ctx) {
     err(`${p} keys has one command: ${p} keys rotate, which replaces this device's agent key with a new one.`);
     return 2;
   }
+  const { values } = parseArgs({ args: rest.slice(1), options: { algorithm: { type: "string" }, "keep-old": { type: "boolean" } } });
+  const problem = algorithmProblem(values.algorithm);
+  if (problem) {
+    err(problem);
+    return 2;
+  }
   const agent = needAgent(ctx, "keys rotate");
   if (!agent) return 2;
-  const keys = newKeyPair();
+  // As the key it replaces, unless asked: a post-quantum key is never swapped for an older kind unsaid.
+  const algorithm = values.algorithm ?? algorithmOf(agent.private_key);
+  const keys = newKeyPair(algorithm);
+  const named = namedAlgorithm(algorithm);
   const timestamp = signingTime();
   // The new key is saved beside the old one first, so a rotation the server makes is never lost here.
   try {
@@ -1434,7 +1485,9 @@ async function keysCommand(rest, ctx) {
   }
   const { status, body } = await agentCall(ctx, agent.private_key, agent.agent_id, "POST", "/api/agent/keys/rotate", {
     new_public_key: keys.publicKey,
-    new_signature: signText(rotateString(agent.agent_id, keys.publicKey, timestamp), keys.privateKey),
+    new_signature: signText(rotateString(agent.agent_id, keys.publicKey, timestamp, named.algorithm), keys.privateKey),
+    ...named,
+    ...(values["keep-old"] ? { keep_current: true } : {}),
   }, timestamp).catch((e) => ({ status: 0, body: { error: e.message } }));
   if (status < 200 || status > 299) {
     saveAgent(env, api, agent);
@@ -1443,7 +1496,7 @@ async function keysCommand(rest, ctx) {
   }
   const { next_public_key, next_private_key, ...kept } = agent;
   saveAgent(env, api, { ...kept, public_key: keys.publicKey, private_key: keys.privateKey, rotated_at: new Date().toISOString() });
-  out(`New key in use for ${agent.agent_id}; the old one no longer works. It is in ${agentPath(env)}.`);
+  out(`New key in use for ${agent.agent_id}; the old one ${values["keep-old"] ? `still works where else it is kept, until ${p} keys rotate runs here again` : "no longer works"}. It is in ${agentPath(env)}.`);
   return 0;
 }
 

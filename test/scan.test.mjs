@@ -369,6 +369,13 @@ test("ws scan is reachable from ws, with its own help", async () => {
 
 const API = "https://ws.test";
 
+/** A machine's public key, Ed25519 (43 characters) or ML-DSA-65, and what a request that names its algorithm signs first. */
+const publicKeyOf = (key) => createPublicKey({ key: key.length === 43 ? { kty: "OKP", crv: "Ed25519", x: key } : { kty: "AKP", alg: "ML-DSA-65", pub: key }, format: "jwk" });
+const named = (init) => (init.headers["x-ws-algorithm"] ? `${init.headers["x-ws-algorithm"]} ` : "");
+const [NODE_MAJOR, NODE_MINOR] = process.versions.node.split(".").map(Number);
+/** Whether this Node makes ML-DSA-65 keys (24.6, with OpenSSL 3.5). */
+const PQ = NODE_MAJOR > 24 || (NODE_MAJOR === 24 && NODE_MINOR >= 6);
+
 /** A fake WorldSignals that enrols with a token and checks each machine signature. */
 function fakeWorldSignals() {
   const calls = [];
@@ -413,8 +420,8 @@ function fakeWorldSignals() {
     }
     if (u.pathname === "/api/machines/pair/mpr_1") {
       const pairing = pairs.get("mpr_1");
-      const pub = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: pairing.key }, format: "jwk" });
-      const ok = verify(null, Buffer.from(`GET ${u.pathname} ${init.headers["x-ws-timestamp"]} `), pub, Buffer.from(init.headers["x-ws-signature"], "base64url"));
+      const pub = publicKeyOf(pairing.key);
+      const ok = verify(null, Buffer.from(`${named(init)}GET ${u.pathname} ${init.headers["x-ws-timestamp"]} `), pub, Buffer.from(init.headers["x-ws-signature"], "base64url"));
       if (!ok) return json({ error: "bad signature" }, 401);
       polls++;
       // Approved on the second look, as if someone ran ws machine approve meanwhile.
@@ -428,8 +435,8 @@ function fakeWorldSignals() {
     const key = keys.get(id);
     if (!key) return json({ error: "unknown machine" }, 401);
     const hash = body ? createHash("sha256").update(body).digest("base64url") : "";
-    const text = `${init.method} ${u.pathname}${u.search} ${init.headers["x-ws-timestamp"]} ${hash}`;
-    const pub = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: key }, format: "jwk" });
+    const text = `${named(init)}${init.method} ${u.pathname}${u.search} ${init.headers["x-ws-timestamp"]} ${hash}`;
+    const pub = publicKeyOf(key);
     if (!verify(null, Buffer.from(text), pub, Buffer.from(init.headers["x-ws-signature"], "base64url"))) return json({ error: "bad signature" }, 401);
     if (u.pathname === "/api/machine/report") return json({ machine_id: id, label: "Reception PC", account: { name: "Ribeiro & Costa" }, changes: { added: 3, removed: 0, upgraded: 0 }, console_url: `${API}/console/machines/${id}` });
     if (u.pathname === "/api/machine" && init.method === "DELETE") {
@@ -643,6 +650,25 @@ test("ws machine approve <code> adds the waiting machine", async () => {
   const ok = await machineWith(["approve", "nope"], { ws });
   assert.equal(ok.code, 1);
   assert.match(ok.err, /No machine is waiting/);
+});
+
+test("--algorithm ml-dsa-65 enrols with a post-quantum key and signs with it; an enrolled machine keeps its key", { skip: !PQ && "needs Node 24.6" }, async () => {
+  const wrong = await alertsWith(["--alerts", "--token", "wsm_good", "--yes", "--algorithm", "rsa"]);
+  assert.equal(wrong.code, 2);
+  assert.match(wrong.err, /--algorithm is ed25519 or ml-dsa-65/);
+  const r = await alertsWith(["--alerts", "--token", "wsm_good", "--yes", "--algorithm", "ml-dsa-65"]);
+  assert.equal(r.code, 0, r.err);
+  const [enrol, report] = r.ws.calls;
+  assert.equal(enrol.body.algorithm, "ml-dsa-65");
+  assert.equal(enrol.body.public_key.length, 2603);
+  assert.equal(report.headers["x-ws-algorithm"], "ml-dsa-65");
+  assert.equal((await alertsWith(["--upload"], { ws: r.ws, env: r.env })).code, 0);
+  const other = await alertsWith(["--alerts", "--yes", "--algorithm", "ed25519"], { ws: r.ws, env: r.env });
+  assert.equal(other.code, 2);
+  assert.match(other.err, /--forget removes it/);
+  const paired = await machineWith(["add", "--yes", "--algorithm", "ml-dsa-65"]);
+  assert.equal(paired.code, 0, paired.err);
+  assert.equal(paired.ws.calls[0].body.algorithm, "ml-dsa-65");
 });
 
 test("scheduling as root refuses a script others can change", async () => {

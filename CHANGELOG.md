@@ -3,6 +3,15 @@
 Versions of the `worldsignals` package on npm. Not every tagged or committed version was published: 0.2.0, 0.2.1,
 0.4.0 and 0.4.1 never reached npm, and their changes first shipped in the next version that did.
 
+## Unreleased
+
+- New: `--algorithm ml-dsa-65` on `signup`, `recover`, `keys rotate`, `scan --alerts`, `machine enrol` and
+  `machine add` makes a post-quantum key (ML-DSA-65, FIPS 204) instead of an Ed25519 one. Its requests name it in
+  `X-WS-Algorithm`, and the name is part of what is signed. It needs Node 24.6 or later. Without the option nothing
+  changes: keys are Ed25519 and requests are signed as before.
+- `keys rotate` keeps the algorithm of the key it replaces; `--keep-old`, when moving to the other algorithm, lets the
+  old key go on working where else it is kept until the next rotation.
+
 ## 0.6.0 (2026-11-16)
 
 - New package: `worldsignals-scan` (`scan/`) is the scanner on its own, for people who want only the security check. It

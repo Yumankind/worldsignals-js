@@ -160,8 +160,9 @@ async function agentServer(routes) {
     const body = init.body ?? "";
     const hash = body ? createHash("sha256").update(body).digest("base64url") : "";
     const u = new URL(url);
-    const message = `${method} ${u.pathname}${u.search} ${h["x-ws-timestamp"]} ${hash}`;
-    const key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: publicKey }, format: "jwk" });
+    const algorithm = h["x-ws-algorithm"]; // named, it is signed too
+    const message = `${algorithm ? `${algorithm} ` : ""}${method} ${u.pathname}${u.search} ${h["x-ws-timestamp"]} ${hash}`;
+    const key = createPublicKey({ key: algorithm ? { kty: "AKP", alg: "ML-DSA-65", pub: publicKey } : { kty: "OKP", crv: "Ed25519", x: publicKey }, format: "jwk" });
     return Math.abs(Date.now() / 1000 - Number(h["x-ws-timestamp"])) < 300 && verify(null, Buffer.from(message), key, Buffer.from(h["x-ws-signature"] ?? "", "base64url"));
   };
   const fetch = async (url, init = {}) => {
@@ -538,6 +539,58 @@ test("keys rotate sends a new public key, signed by the old key and the new one,
   const before = readAgent(refusedRotate.env, "https://ws.test").private_key;
   assert.equal(await run(["keys", "rotate"], { fetch: refusedRotate.server.fetch, env: refusedRotate.env, ...capture() }), 1);
   assert.equal(readAgent(refusedRotate.env, "https://ws.test").private_key, before);
+});
+
+// ML-DSA-65 keys (--algorithm): only a Node with OpenSSL 3.5 makes them (24.6), so an older one tests the refusal.
+const [NODE_MAJOR, NODE_MINOR] = process.versions.node.split(".").map(Number);
+const PQ = NODE_MAJOR > 24 || (NODE_MAJOR === 24 && NODE_MINOR >= 6);
+
+test("--algorithm ml-dsa-65 says which Node it needs", { skip: PQ && "this Node has it" }, async () => {
+  const io = capture();
+  assert.equal(await run(["signup", "--algorithm", "ml-dsa-65"], { fetch: () => assert.fail("no request"), env: agentEnv(), ...io }), 2);
+  assert.match(io.lines.err[0], /needs Node 24\.6 or later/);
+});
+
+test("signup --algorithm ml-dsa-65 makes a post-quantum key, names it, and signs every request with it", { skip: !PQ && "needs Node 24.6" }, async () => {
+  const unknown = capture();
+  assert.equal(await run(["signup", "--algorithm", "rsa"], { fetch: () => assert.fail("no request"), env: agentEnv(), ...unknown }), 2);
+  assert.match(unknown.lines.err[0], /--algorithm is ed25519 or ml-dsa-65/);
+
+  const env = agentEnv();
+  const server = await agentServer({ ...INIT, "GET /api/agent/me": () => [200, { agent_id: "agt_1", status: "unpaid" }] });
+  assert.equal(await run(["signup", "--algorithm", "ml-dsa-65"], { fetch: server.fetch, env, ...capture() }), 0);
+  assert.equal(await run(["status"], { fetch: server.fetch, env, ...capture() }), 0);
+  const [init, me] = server.calls;
+  assert.equal(init.body.algorithm, "ml-dsa-65");
+  assert.equal(init.body.public_key.length, 2603);
+  for (const c of [init, me]) {
+    assert.equal(c.headers["x-ws-algorithm"], "ml-dsa-65");
+    assert.ok(c.signed, `${c.path} is signed, the algorithm's name included`);
+  }
+});
+
+test("keys rotate --algorithm ml-dsa-65 moves an Ed25519 agent over, and later rotations stay there", { skip: !PQ && "needs Node 24.6" }, async () => {
+  const { createPublicKey, verify } = await import("node:crypto");
+  const { env, server } = await withAgent({
+    "POST /api/agent/keys/rotate": ({ body, agentId, keys }) => {
+      keys.set(agentId, body.new_public_key);
+      return [200, { ok: true }];
+    },
+  });
+  const io = capture();
+  assert.equal(await run(["keys", "rotate", "--algorithm", "ml-dsa-65", "--keep-old"], { fetch: server.fetch, env, ...io }), 0);
+  assert.match(io.lines.out[0], /the old one still works where else it is kept/);
+  assert.equal(await run(["keys", "rotate"], { fetch: server.fetch, env, ...capture() }), 0);
+  const [first, second] = server.calls;
+  assert.ok(first.signed && second.signed);
+  assert.equal(first.headers["x-ws-algorithm"], undefined, "the Ed25519 key signs as it always did");
+  assert.equal(second.headers["x-ws-algorithm"], "ml-dsa-65");
+  assert.deepEqual([first.body.algorithm, first.body.keep_current, second.body.algorithm, second.body.keep_current], ["ml-dsa-65", true, "ml-dsa-65", undefined]);
+  for (const c of [first, second]) {
+    const message = Buffer.from(`rotate agt_1 ml-dsa-65 ${c.body.new_public_key} ${c.headers["x-ws-timestamp"]}`);
+    const key = createPublicKey({ key: { kty: "AKP", alg: "ML-DSA-65", pub: c.body.new_public_key }, format: "jwk" });
+    assert.ok(verify(null, message, key, Buffer.from(c.body.new_signature, "base64url")), "signed by the new key too");
+  }
 });
 
 test("recover makes a new key, prints the code for the console and, once approved, signs as the old agent", async () => {
